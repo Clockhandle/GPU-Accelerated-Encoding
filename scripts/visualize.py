@@ -186,7 +186,24 @@ plt.close(fig)
 print(f"Saved: {out}")
 
 # ════════════════════════════════════════════════════════════════════════════
-# Chart 6 — Summary dashboard (2×3 grid)
+# Chart 6 — PSNR comparison across all encoders & resolutions
+# ════════════════════════════════════════════════════════════════════════════
+fig, ax = plt.subplots(figsize=(10, 5.5))
+grouped_bar(ax, "psnr", "PSNR (dB)",
+            "Quality Comparison — Average PSNR by Encoder & Resolution",
+            fmt="{:.2f}")
+ax.set_xlabel("Resolution", fontsize=10)
+# Higher is better annotation
+ax.annotate("Higher is better ↑", xy=(0.98, 0.97), xycoords="axes fraction",
+            ha="right", va="top", fontsize=9, color="gray", style="italic")
+fig.tight_layout()
+out = os.path.join(OUT_DIR, "06_psnr_comparison.png")
+fig.savefig(out, bbox_inches="tight")
+plt.close(fig)
+print(f"Saved: {out}")
+
+# ════════════════════════════════════════════════════════════════════════════
+# Chart 7 — Summary dashboard (2×3 grid)
 # ════════════════════════════════════════════════════════════════════════════
 fig, axes = plt.subplots(1, 3, figsize=(16, 5.5))
 fig.suptitle("GPU-Accelerated Encoding Benchmark — RTX 3060 vs CPU (300 frames)",
@@ -208,7 +225,7 @@ for ax, res in zip(axes, RESOLUTION_ORDER):
     ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
 
 fig.tight_layout()
-out = os.path.join(OUT_DIR, "06_dashboard.png")
+out = os.path.join(OUT_DIR, "07_dashboard.png")
 fig.savefig(out, bbox_inches="tight")
 plt.close(fig)
 print(f"Saved: {out}")

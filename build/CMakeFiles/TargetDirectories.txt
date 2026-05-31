@@ -1,3 +1,0 @@
-/home/clockhandle/GPU-Accelerated-Encoding/build/CMakeFiles/gpu_encode.dir
-/home/clockhandle/GPU-Accelerated-Encoding/build/CMakeFiles/edit_cache.dir
-/home/clockhandle/GPU-Accelerated-Encoding/build/CMakeFiles/rebuild_cache.dir

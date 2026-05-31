@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG -L/usr/lib/x86_64-linux-gnu -lx264 -lx265 CMakeFiles/gpu_encode.dir/src/main.cpp.o CMakeFiles/gpu_encode.dir/src/cpu_encoder.cpp.o CMakeFiles/gpu_encode.dir/src/nvenc_encoder.cpp.o -o gpu_encode  -lx264 -lx265 -ldl -lnvidia-ml /usr/lib/x86_64-linux-gnu/libcuda.so 

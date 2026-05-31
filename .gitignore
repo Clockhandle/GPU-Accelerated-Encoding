@@ -1,5 +1,25 @@
+# Python
 __pycache__/
 *.pyc
-*.csv
-*.log
 .env
+.venv/
+
+# Large raw YUV test samples (regenerate with ffmpeg)
+samples/
+
+# Encoded output files (intermediate benchmark artifacts)
+results/*.h264
+results/*.h265
+build/*.h264
+build/*.h265
+
+# Build intermediates (keep gpu_encode binary, ignore compile artifacts)
+build/CMakeFiles/
+build/CMakeCache.txt
+build/cmake_install.cmake
+build/Makefile
+build/**/*.o
+build/**/*.d
+build/**/*.internal
+build/**/*.make
+build/**/*.marks
