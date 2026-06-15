@@ -1,8 +1,14 @@
 #include "encoder.h"
+#include <algorithm>
 
 // dynlink headers provide all CUDA types — do NOT also include <cuda.h>
 #include "ffnvcodec/dynlink_loader.h"
 #include "ffnvcodec/nvEncodeAPI.h"
+#include <dlfcn.h>
+
+// Define the official CUDA signatures for host memory
+typedef int (*PFN_cuMemAllocHost)(void** pp, size_t bytesize);
+typedef int (*PFN_cuMemFreeHost)(void* p);
 
 #include <nvml.h>
 #include <chrono>
@@ -12,7 +18,17 @@
 #include <thread>
 #include <atomic>
 #include <cstring>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
 
+// A simple wrapper for your pinned memory
+struct FrameBuffer {
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    bool isEOF = false;
+};
 // ── NVML GPU utilization polling ────────────────────────────────────────────
 struct GpuMonitor {
     std::atomic<bool>   running{false};
@@ -31,7 +47,7 @@ struct GpuMonitor {
                 if (nvmlDeviceGetUtilizationRates(device, &u) == NVML_SUCCESS) {
                     sum += u.gpu; ++count;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
             avgUtil = count > 0 ? sum / count : 0.0;
         });
@@ -55,11 +71,22 @@ struct NvencSession {
     CUcontext                  cuCtx  = nullptr;
     void*                      encoder = nullptr;
 
+    PFN_cuMemAllocHost         cuMemAllocHost = nullptr;
+    PFN_cuMemFreeHost          cuMemFreeHost  = nullptr;
+    void* cudaLibHandle  = nullptr;
+
     NvencSession() {
         if (cuda_load_functions(&cuda, nullptr) < 0)
             throw std::runtime_error("NVENC: failed to load CUDA functions");
         if (nvenc_load_functions(&nvenc, nullptr) < 0)
             throw std::runtime_error("NVENC: failed to load NVENC functions");
+
+        // ── Ubuntu/Linux specific dynamic load for missing functions ──
+        cudaLibHandle = dlopen("libcuda.so.1", RTLD_LAZY);
+        if (cudaLibHandle) {
+            cuMemAllocHost = (PFN_cuMemAllocHost)dlsym(cudaLibHandle, "cuMemAllocHost");
+            cuMemFreeHost  = (PFN_cuMemFreeHost)dlsym(cudaLibHandle, "cuMemFreeHost");
+        }
 
         // Populate the full NVENC API function table
         api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
@@ -87,6 +114,7 @@ struct NvencSession {
         if (cuCtx)   cuda->cuCtxDestroy(cuCtx);
         if (nvenc)   nvenc_free_functions(&nvenc);
         if (cuda)    cuda_free_functions(&cuda);
+        if (cudaLibHandle) dlclose(cudaLibHandle);
     }
 };
 
@@ -147,10 +175,41 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
     // ── Allocate double-buffered I/O ─────────────────────────────────────
     // Using 2 input + 2 output buffers lets us keep the GPU pipeline fed
     // while we read the previous frame's bitstream.
+    // ── Allocate double-buffered I/O ─────────────────────────────────────
     constexpr int PIPELINE_DEPTH = 2;
     NV_ENC_INPUT_PTR  inputBufs[PIPELINE_DEPTH]{};
     NV_ENC_OUTPUT_PTR outputBufs[PIPELINE_DEPTH]{};
 
+    // 1. Calculate frameSize BEFORE using it
+    int frameSize = cfg.width * cfg.height * 3 / 2;
+
+    // 2. Setup Queues
+    const int POOL_SIZE = 4;
+    std::queue<FrameBuffer> freeQueue;
+    std::queue<FrameBuffer> readyQueue;
+    std::mutex queueMutex;
+    std::condition_variable cvReady;
+    std::condition_variable cvFree;
+
+    bool usePinnedMemory = (session.cuMemAllocHost && session.cuMemFreeHost);
+
+    // 3. Allocate the Ring Buffer Pool
+    for (int i = 0; i < POOL_SIZE; ++i) {
+        FrameBuffer fb;
+        fb.size = frameSize;
+        if (usePinnedMemory) {
+            if (session.cuMemAllocHost((void**)&fb.data, frameSize) != 0) {
+                usePinnedMemory = false; // Fallback if allocation fails midway
+            }
+        }
+        // If pinned memory failed or isn't available, fallback to standard heap
+        if (!usePinnedMemory) {
+            fb.data = new uint8_t[frameSize]; 
+        }
+        freeQueue.push(fb);
+    }
+
+    // 4. Create NVENC Buffers
     for (int i = 0; i < PIPELINE_DEPTH; ++i) {
         NV_ENC_CREATE_INPUT_BUFFER ib{};
         ib.version   = NV_ENC_CREATE_INPUT_BUFFER_VER;
@@ -166,8 +225,6 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
         outputBufs[i] = ob.bitstreamBuffer;
     }
 
-    int frameSize = cfg.width * cfg.height * 3 / 2;
-    std::vector<uint8_t> yuvBuf(frameSize);
     int framesSubmitted = 0;
     int framesEncoded   = 0;
 
@@ -189,15 +246,53 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
 
     GpuMonitor monitor;
     monitor.start();
+
+    // ── Launch the Background Disk Reader Thread ─────────────────────────
+    std::thread readerThread([&]() {
+        while (true) {
+            FrameBuffer fb;
+            
+            // Wait for an empty buffer to use
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                cvFree.wait(lock, [&]{ return !freeQueue.empty(); });
+                fb = freeQueue.front();
+                freeQueue.pop();
+            }
+
+            // Read from disk without blocking the GPU
+            size_t bytesRead = fread(fb.data, 1, frameSize, fin);
+            fb.isEOF = (bytesRead == 0);
+
+            // Push to ready queue and wake up the encoder
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push(fb);
+            }
+            cvReady.notify_one();
+
+            if (fb.isEOF) break;
+        }
+    });
+
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    // ── Encode loop ──────────────────────────────────────────────────────
+    // ── New Async Encode loop ────────────────────────────────────────────
     while (cfg.frameCount == 0 || framesSubmitted < cfg.frameCount) {
-        if (fread(yuvBuf.data(), 1, frameSize, fin) == 0) break;
+        FrameBuffer fb;
+
+        // Instantly grab the next ready frame from RAM
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            cvReady.wait(lock, [&]{ return !readyQueue.empty(); });
+            fb = readyQueue.front();
+            readyQueue.pop();
+        }
+
+        if (fb.isEOF) break; // Reached end of file
 
         int slot = framesSubmitted % PIPELINE_DEPTH;
 
-        // If this slot was used before, drain its output first
         if (framesSubmitted >= PIPELINE_DEPTH)
             drainSlot(slot);
 
@@ -206,22 +301,28 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
         lockIn.version     = NV_ENC_LOCK_INPUT_BUFFER_VER;
         lockIn.inputBuffer = inputBufs[slot];
         session.api.nvEncLockInputBuffer(enc, &lockIn);
-        // Copy Y plane
-        uint8_t* src = yuvBuf.data();
+        
+        // Use fb.data instead of yuvBuf
+        uint8_t* src = fb.data; 
         uint8_t* dst = static_cast<uint8_t*>(lockIn.bufferDataPtr);
         uint32_t pitch = lockIn.pitch;
+        
         for (int row = 0; row < cfg.height; ++row)
             memcpy(dst + row * pitch, src + row * cfg.width, cfg.width);
-        // Copy UV planes (interleaved in IYUV after Y plane)
+        
         src += cfg.width * cfg.height;
         dst += pitch * cfg.height;
         int uvHeight = cfg.height / 2, uvWidth = cfg.width / 2;
+        
         for (int row = 0; row < uvHeight; ++row)
             memcpy(dst + row * (pitch / 2), src + row * uvWidth, uvWidth);
+        
         src += uvWidth * uvHeight;
         dst += (pitch / 2) * uvHeight;
+        
         for (int row = 0; row < uvHeight; ++row)
             memcpy(dst + row * (pitch / 2), src + row * uvWidth, uvWidth);
+            
         session.api.nvEncUnlockInputBuffer(enc, inputBufs[slot]);
 
         // Submit frame to encoder
@@ -237,8 +338,18 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
         picParams.inputTimeStamp  = framesSubmitted;
         session.api.nvEncEncodePicture(enc, &picParams);
 
+        // Recycle the buffer back to the reader thread
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            freeQueue.push(fb);
+        }
+        cvFree.notify_one();
+
         ++framesSubmitted;
     }
+
+    // IMPORTANT: Wait for the background thread to finish before exiting
+    readerThread.join();
 
     // ── Flush: drain remaining buffered frames ───────────────────────────
     // Drain any slots submitted but not yet drained
@@ -262,12 +373,28 @@ static EncodeResult encodeImpl(const EncodeConfig& cfg,
         session.api.nvEncDestroyInputBuffer(enc, inputBufs[i]);
         session.api.nvEncDestroyBitstreamBuffer(enc, outputBufs[i]);
     }
+    // ── Destroy Buffer Pool ──────────────────────────────────────────────
+    auto freeBufferPool = [&](std::queue<FrameBuffer>& q) {
+        while (!q.empty()) {
+            FrameBuffer fb = q.front();
+            q.pop();
+            if (fb.data) {
+                if (usePinnedMemory) session.cuMemFreeHost(fb.data);
+                else delete[] fb.data;
+            }
+        }
+    };
+    
+    freeBufferPool(freeQueue);
+    freeBufferPool(readyQueue);
+
     fclose(fin);
     fclose(fout);
 
     result.framesEncoded = framesEncoded;
     result.encodeTimeMs  = std::chrono::duration<double, std::milli>(t1 - t0).count();
     result.fps           = framesEncoded / (result.encodeTimeMs / 1000.0);
+
     return result;
 }
 

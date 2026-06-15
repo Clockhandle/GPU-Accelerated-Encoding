@@ -7,6 +7,16 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+
+struct FrameBuffer {
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    bool isEOF = false;
+};
 
 namespace CpuEncoder {
 
@@ -16,9 +26,7 @@ EncodeResult encodeH264(const EncodeConfig& cfg) {
 
     // ── Open input YUV file ──────────────────────────────────────────────
     FILE* fin = fopen(cfg.inputFile.c_str(), "rb");
-    if (!fin)
-        throw std::runtime_error("x264: cannot open input: " + cfg.inputFile);
-
+    if (!fin) throw std::runtime_error("x264: cannot open input: " + cfg.inputFile);
     FILE* fout = fopen(cfg.outputFile.c_str(), "wb");
     if (!fout) { fclose(fin); throw std::runtime_error("x264: cannot open output: " + cfg.outputFile); }
 
@@ -39,45 +47,102 @@ EncodeResult encodeH264(const EncodeConfig& cfg) {
     x264_t* encoder = x264_encoder_open(&param);
     if (!encoder) { fclose(fin); fclose(fout); throw std::runtime_error("x264: encoder open failed"); }
 
-    // ── Alloc picture ───────────────────────────────────────────────────
     x264_picture_t pic, pic_out;
     x264_picture_alloc(&pic, X264_CSP_I420, cfg.width, cfg.height);
 
     int lumaSize   = cfg.width * cfg.height;
     int chromaSize = lumaSize / 4;
     int frameSize  = lumaSize + 2 * chromaSize;
-    std::vector<uint8_t> yuvBuf(frameSize);
-    int framesEncoded = 0;
 
+    // ── Setup Async Ring Buffer ──────────────────────────────────────────
+    const int POOL_SIZE = 4;
+    std::queue<FrameBuffer> freeQueue;
+    std::queue<FrameBuffer> readyQueue;
+    std::mutex queueMutex;
+    std::condition_variable cvReady;
+    std::condition_variable cvFree;
+
+    // Allocate standard CPU heap memory for the buffers
+    for (int i = 0; i < POOL_SIZE; ++i) {
+        FrameBuffer fb;
+        fb.size = frameSize;
+        fb.data = new uint8_t[frameSize];
+        freeQueue.push(fb);
+    }
+
+    // ── Launch the Background Disk Reader Thread ─────────────────────────
+    std::thread readerThread([&]() {
+        while (true) {
+            FrameBuffer fb;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                cvFree.wait(lock, [&]{ return !freeQueue.empty(); });
+                fb = freeQueue.front();
+                freeQueue.pop();
+            }
+
+            size_t bytesRead = fread(fb.data, 1, frameSize, fin);
+            fb.isEOF = (bytesRead == 0);
+
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push(fb);
+            }
+            cvReady.notify_one();
+
+            if (fb.isEOF) break;
+        }
+    });
+
+    int framesEncoded = 0;
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    // ── Encode loop ──────────────────────────────────────────────────────
+    // ── Async Encode loop ────────────────────────────────────────────────
     while (cfg.frameCount == 0 || framesEncoded < cfg.frameCount) {
-        size_t bytesRead = fread(yuvBuf.data(), 1, frameSize, fin);
-        if (bytesRead == 0) break;
-        // Copy Y, U, V planes into x264's allocated picture buffers
-        memcpy(pic.img.plane[0], yuvBuf.data(),                    lumaSize);
-        memcpy(pic.img.plane[1], yuvBuf.data() + lumaSize,         chromaSize);
-        memcpy(pic.img.plane[2], yuvBuf.data() + lumaSize + chromaSize, chromaSize);
+        FrameBuffer fb;
+
+        // Instantly grab the next ready frame from RAM
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            cvReady.wait(lock, [&]{ return !readyQueue.empty(); });
+            fb = readyQueue.front();
+            readyQueue.pop();
+        }
+
+        if (fb.isEOF) break;
+
+        // Copy Y, U, V planes directly from our async buffer into x264
+        memcpy(pic.img.plane[0], fb.data, lumaSize);
+        memcpy(pic.img.plane[1], fb.data + lumaSize, chromaSize);
+        memcpy(pic.img.plane[2], fb.data + lumaSize + chromaSize, chromaSize);
 
         pic.i_pts = framesEncoded;
         x264_nal_t* nals;
         int nalCount;
         int frameBytes = x264_encoder_encode(encoder, &nals, &nalCount, &pic, &pic_out);
-        if (frameBytes < 0) break;
+        
         if (frameBytes > 0) {
             for (int i = 0; i < nalCount; ++i) {
                 fwrite(nals[i].p_payload, 1, nals[i].i_payload, fout);
                 result.outputBytes += nals[i].i_payload;
             }
         }
+
+        // Recycle the buffer
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            freeQueue.push(fb);
+        }
+        cvFree.notify_one();
+
         ++framesEncoded;
+        if (frameBytes < 0) break;
     }
 
+    // Wait for reader to finish
+    readerThread.join();
+
     // ── Flush: drain all buffered frames ─────────────────────────────────
-    // x264 lookahead can buffer ALL submitted frames; must use
-    // x264_encoder_delayed_frames() to know when draining is complete,
-    // because encode() can return 0 bytes even with frames still queued.
     {
         x264_nal_t* nals; int nalCount;
         while (x264_encoder_delayed_frames(encoder) > 0) {
@@ -88,12 +153,23 @@ EncodeResult encodeH264(const EncodeConfig& cfg) {
                     result.outputBytes += nals[i].i_payload;
                 }
             } else if (frameBytes < 0) {
-                break; // encode error
+                break;
             }
         }
     }
 
     auto t1 = std::chrono::high_resolution_clock::now();
+
+    // ── Cleanup Buffer Pool ──────────────────────────────────────────────
+    auto freeBufferPool = [&](std::queue<FrameBuffer>& q) {
+        while (!q.empty()) {
+            FrameBuffer fb = q.front();
+            q.pop();
+            delete[] fb.data;
+        }
+    };
+    freeBufferPool(freeQueue);
+    freeBufferPool(readyQueue);
 
     x264_picture_clean(&pic);
     x264_encoder_close(encoder);
@@ -143,35 +219,101 @@ EncodeResult encodeH265(const EncodeConfig& cfg) {
 
     int lumaSize   = cfg.width * cfg.height;
     int chromaSize = lumaSize / 4;
-    std::vector<uint8_t> yuvBuf(lumaSize + 2 * chromaSize);
-    pic->planes[0] = yuvBuf.data();
-    pic->planes[1] = yuvBuf.data() + lumaSize;
-    pic->planes[2] = yuvBuf.data() + lumaSize + chromaSize;
+    int frameSize  = lumaSize + 2 * chromaSize;
+
     pic->stride[0] = cfg.width;
     pic->stride[1] = cfg.width / 2;
     pic->stride[2] = cfg.width / 2;
 
+    // ── Setup Async Ring Buffer ──────────────────────────────────────────
+    const int POOL_SIZE = 4;
+    std::queue<FrameBuffer> freeQueue;
+    std::queue<FrameBuffer> readyQueue;
+    std::mutex queueMutex;
+    std::condition_variable cvReady;
+    std::condition_variable cvFree;
+
+    // Allocate standard CPU heap memory for the buffers
+    for (int i = 0; i < POOL_SIZE; ++i) {
+        FrameBuffer fb;
+        fb.size = frameSize;
+        fb.data = new uint8_t[frameSize];
+        freeQueue.push(fb);
+    }
+
+    // ── Launch the Background Disk Reader Thread ─────────────────────────
+    std::thread readerThread([&]() {
+        while (true) {
+            FrameBuffer fb;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                cvFree.wait(lock, [&]{ return !freeQueue.empty(); });
+                fb = freeQueue.front();
+                freeQueue.pop();
+            }
+
+            size_t bytesRead = fread(fb.data, 1, frameSize, fin);
+            fb.isEOF = (bytesRead == 0);
+
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push(fb);
+            }
+            cvReady.notify_one();
+
+            if (fb.isEOF) break;
+        }
+    });
+
     int framesEncoded = 0;
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    // ── Encode loop ──────────────────────────────────────────────────────
+    // ── Async Encode loop ────────────────────────────────────────────────
     while (cfg.frameCount == 0 || framesEncoded < cfg.frameCount) {
-        if (fread(yuvBuf.data(), 1, yuvBuf.size(), fin) == 0) break;
+        FrameBuffer fb;
+
+        // Instantly grab the next ready frame from RAM
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            cvReady.wait(lock, [&]{ return !readyQueue.empty(); });
+            fb = readyQueue.front();
+            readyQueue.pop();
+        }
+
+        if (fb.isEOF) break;
+
         pic->pts = framesEncoded;
 
-        x265_nal*    nals;
+        // Map x265 planes directly to our async buffer
+        pic->planes[0] = fb.data;
+        pic->planes[1] = fb.data + lumaSize;
+        pic->planes[2] = fb.data + lumaSize + chromaSize;
+
+        x265_nal* nals;
         uint32_t     nalCount;
         x265_picture picOut;
         int ret = x265_encoder_encode(encoder, &nals, &nalCount, pic, &picOut);
-        if (ret < 0) break;
+        
         if (ret > 0) {
             for (uint32_t i = 0; i < nalCount; ++i) {
                 fwrite(nals[i].payload, 1, nals[i].sizeBytes, fout);
                 result.outputBytes += nals[i].sizeBytes;
             }
         }
+
+        // Recycle the buffer
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            freeQueue.push(fb);
+        }
+        cvFree.notify_one();
+
         ++framesEncoded;
+        if (ret < 0) break;
     }
+
+    // Wait for reader to finish
+    readerThread.join();
 
     // ── Flush ────────────────────────────────────────────────────────────
     x265_nal* nals; uint32_t nalCount;
@@ -184,6 +326,17 @@ EncodeResult encodeH265(const EncodeConfig& cfg) {
     }
 
     auto t1 = std::chrono::high_resolution_clock::now();
+
+    // ── Cleanup Buffer Pool ──────────────────────────────────────────────
+    auto freeBufferPool = [&](std::queue<FrameBuffer>& q) {
+        while (!q.empty()) {
+            FrameBuffer fb = q.front();
+            q.pop();
+            delete[] fb.data;
+        }
+    };
+    freeBufferPool(freeQueue);
+    freeBufferPool(readyQueue);
 
     x265_picture_free(pic);
     x265_encoder_close(encoder);
