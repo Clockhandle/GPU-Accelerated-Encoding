@@ -43,11 +43,15 @@ struct GpuMonitor {
         pollThread = std::thread([this]() {
             double sum = 0.0; int count = 0;
             while (running) {
-                nvmlUtilization_t u{};
-                if (nvmlDeviceGetUtilizationRates(device, &u) == NVML_SUCCESS) {
-                    sum += u.gpu; ++count;
+                unsigned int util = 0;
+                unsigned int samplingPeriod = 0;
+                // Query the dedicated NVENC silicon, not the CUDA cores
+                if (nvmlDeviceGetEncoderUtilization(device, &util, &samplingPeriod) == NVML_SUCCESS) {
+                    sum += util; 
+                    ++count;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                // Drop the sleep timer to 50ms since this benchmark is blistering fast
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             avgUtil = count > 0 ? sum / count : 0.0;
         });
